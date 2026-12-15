@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSSL and TLS certificates: revision notes</title>
+<meta name="claude:search" content="Revision notes on OpenSSL and TLS certificates for RHCSA and OpenShift study. Reads as a long reference document with diagrams, command tables and code blocks covering keys, CSRs, certificates, SAN, extensions, signing with your own CA, OpenShift routes and common errors. Similar to a cheat sheet or study guide.">
+<style>
+:root{--bg:#ffffff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--code:#f6f8fa;--link:#0969da;--accent:#0969da}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#30363d;--code:#161b22;--link:#4493f8;--accent:#4493f8}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:24px 18px 80px}
+h1,h2,h3{line-height:1.25;margin:1.6em 0 .6em}
+h1{font-size:1.9em;border-bottom:1px solid var(--line);padding-bottom:.3em;margin-top:.4em}
+h2{font-size:1.4em;border-bottom:1px solid var(--line);padding-bottom:.25em}
+h3{font-size:1.15em}
+a{color:var(--link)}
+p,ul,ol{margin:.7em 0}
+li{margin:.25em 0}
+hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+code{font:0.88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--code);padding:.15em .35em;border-radius:5px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;position:relative}
+pre code{background:none;padding:0;font-size:0.85em;white-space:pre}
+.tablewrap{overflow-x:auto;margin:1em 0}
+table{border-collapse:collapse;min-width:100%}
+th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
+th{background:var(--code)}
+.mermaid{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px;margin:1em 0;overflow-x:auto;text-align:center}
+.copy{position:absolute;top:6px;right:6px;font:12px system-ui,sans-serif;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;padding:2px 8px;cursor:pointer}
+#status{color:var(--muted);font-size:.9em}
+</style>
+</head>
+<body>
+<main>
+<p id="status">Loading notes...</p>
+<article id="doc"></article>
+</main>
+<script type="text/markdown" id="md">
+# OpenSSL and TLS Certificates: Revision Notes
+
+Study notes for RHCSA / OpenShift (DO280 / EX280) practice. Covers keys, CSRs, certificates, SAN, extensions, signing with your own CA, verification, and using the results in OpenShift.
+
+Last updated: 2026-12-16
+
+---
+
+## Table of contents
+
+1. [The big picture](#1-the-big-picture)
+2. [The files: what each one is](#2-the-files-what-each-one-is)
+3. [Step-by-step: key, CSR, certificate](#3-step-by-step-key-csr-certificate)
+4. [CSR vs CRT](#4-csr-vs-crt)
+5. [SAN (Subject Alternative Name)](#5-san-subject-alternative-name)
+6. [Certificate extensions](#6-certificate-extensions)
+7. [Your own CA: sign a server certificate](#7-your-own-ca-sign-a-server-certificate)
+8. [Inspect and verify](#8-inspect-and-verify)
+9. [Getting OpenSSL help on a machine](#9-getting-openssl-help-on-a-machine)
+10. [Use in OpenShift](#10-use-in-openshift)
+11. [Common errors and fixes](#11-common-errors-and-fixes)
+12. [Format conversions](#12-format-conversions)
+13. [Revision questions](#13-revision-questions)
+
+---
+
+## 1. The big picture
+
+A TLS certificate proves that a public key belongs to a name (a hostname). A trusted authority (a CA) signs it so clients can believe that claim.
+
+The life cycle:
+
+```mermaid
+flowchart LR
+    A["1. Generate private key<br/>tls.key"] --> B["2. Create CSR<br/>tls.csr<br/>(public key + name + requested extensions)"]
+    B --> C["3. CA signs the CSR<br/>(public CA, your own CA,<br/>or self-signed)"]
+    C --> D["4. Certificate issued<br/>tls.crt"]
+    D --> E["5. Install on server<br/>tls.key + tls.crt (+ CA chain)"]
+```
+
+Key rule: the **private key never leaves your machine** and is never put in the CSR. The CA only sees your public key.
+
+### Who trusts whom (chain of trust)
+
+```mermaid
+flowchart TD
+    R["Root CA certificate<br/>(self-signed, in the client trust store)"] --> I["Intermediate CA certificate<br/>(signed by the root)"]
+    I --> L["Server certificate tls.crt<br/>(signed by the intermediate)"]
+    L --> S["Your web server / OpenShift route"]
+    C["Client (browser, curl, oc)"] -. "walks the chain up<br/>until it reaches a trusted root" .-> R
+```
+
+A client accepts a server certificate only if it can build a chain from that certificate up to a root CA it already trusts, and the hostname matches the SAN.
+
+### Signing flow with a CA
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant CA
+    participant Server
+    participant Client
+    You->>You: openssl genrsa (tls.key)
+    You->>You: openssl req -new (tls.csr)
+    You->>CA: Send tls.csr (no private key)
+    CA->>CA: Check identity, sign with CA private key
+    CA->>You: Return tls.crt (+ CA chain)
+    You->>Server: Install tls.key and tls.crt
+    Client->>Server: HTTPS connection
+    Server->>Client: Present tls.crt
+    Client->>Client: Verify chain to trusted CA, check SAN, check dates
+```
+
+---
+
+## 2. The files: what each one is
+
+| File | Name meaning | Contains | Secret? | Share it? |
+|---|---|---|---|---|
+| `tls.key` | Private key | RSA/EC private key | **Yes** | Never |
+| `tls.csr` | Certificate Signing Request | Public key, subject, requested extensions, signed by your private key | No | Only to a CA |
+| `tls.crt` | Certificate | Public key, subject, issuer, validity, serial, extensions, CA signature | No | Yes |
+| `ca.key` | CA private key | Key used to sign certificates | **Yes** | Never |
+| `ca.crt` | CA certificate | The CA's public certificate | No | Yes, give to clients so they trust it |
+| `ca.srl` | Serial number file | Created by `-CAcreateserial` | No | Keep with the CA |
+
+`.crt`, `.cer` and `.pem` are mostly naming conventions. They are usually the same PEM text format (`-----BEGIN CERTIFICATE-----`).
+
+---
+
+## 3. Step-by-step: key, CSR, certificate
+
+Run each command on its own line.
+
+### 3.1 Private key
+
+```bash
+openssl genrsa -out tls.key 2048
+```
+
+| Part | Meaning |
+|---|---|
+| `genrsa` | Generate an RSA private key |
+| `-out tls.key` | Output file |
+| `2048` | Key size in bits (2048 is the common minimum; 4096 is stronger and slower) |
+
+### 3.2 CSR
+
+```bash
+openssl req -new -key tls.key -out tls.csr \
+  -subj "/C=IN/ST=UP/O=Lab/CN=app.apps.example.com" \
+  -addext "subjectAltName=DNS:app.apps.example.com"
+```
+
+| Part | Meaning |
+|---|---|
+| `req -new` | Start a new request |
+| `-key tls.key` | Key that signs the request (proves you own it) |
+| `-out tls.csr` | Output file |
+| `-subj` | Identity fields so OpenSSL does not ask questions |
+| `-addext "subjectAltName=..."` | Request a SAN (the valid hostnames) |
+| `\` at line end | Continue the command on the next line |
+
+Subject fields:
+
+| Field | Meaning | Example |
+|---|---|---|
+| `C` | Country | `IN` |
+| `ST` | State or province | `UP` |
+| `L` | Locality (city) | `Lucknow` |
+| `O` | Organisation | `Lab` |
+| `OU` | Organisational unit | `IT` |
+| `CN` | Common name (legacy hostname field) | `app.apps.example.com` |
+
+### 3.3 Self-signed certificate (from the CSR)
+
+```bash
+openssl x509 -req -in tls.csr -signkey tls.key -out tls.crt -days 365 \
+  -copy_extensions copy
+```
+
+| Part | Meaning |
+|---|---|
+| `x509 -req` | Turn a CSR into a certificate |
+| `-in tls.csr` | The request to sign |
+| `-signkey tls.key` | Sign with your own key, which makes it **self-signed** |
+| `-out tls.crt` | Output certificate |
+| `-days 365` | Valid for one year |
+| `-copy_extensions copy` | Copy the SAN from the CSR into the certificate (OpenSSL 3.0 or later). Without it, the SAN is lost |
+
+### 3.4 One-liner: key + self-signed certificate, no CSR
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -out tls.crt -days 365 \
+  -subj "/CN=app.apps.example.com" \
+  -addext "subjectAltName=DNS:app.apps.example.com"
+```
+
+`-nodes` means "no DES": the key is not passphrase-encrypted. OpenShift routes and most servers cannot prompt for a passphrase, so use an unencrypted key for them. (OpenSSL 3 also accepts `-noenc` for the same thing.)
+
+---
+
+## 4. CSR vs CRT
+
+| | CSR (`.csr`) | CRT (`.crt`) |
+|---|---|---|
+| Meaning | Certificate Signing Request | Issued certificate |
+| Analogy | Application form | Issued ID card |
+| Contains | Public key, subject, requested extensions | Public key, subject, issuer, validity, serial, extensions, CA signature |
+| Signed by | Your own private key | The CA's private key (yours, if self-signed) |
+| Has validity dates | No | Yes |
+| Used by | You send it to a CA | Server presents it, clients verify it |
+
+Notes:
+
+- A CSR holds no secret. If someone gets it, nothing is exposed.
+- You can request extensions in the CSR, but the **CA decides** what goes in the final certificate. Public CAs usually build their own.
+- `openssl x509 -req` ignores CSR extensions by default, which is why `-copy_extensions copy` is needed.
+
+---
+
+## 5. SAN (Subject Alternative Name)
+
+SAN is a certificate field listing every hostname or IP address the certificate is valid for.
+
+Why it matters:
+
+- The old `CN` field held one name only.
+- SAN lets one certificate cover many names.
+- **Modern clients (Chrome, curl, Java and others) check only the SAN and ignore the CN.** If the hostname is not in the SAN, you get a "name mismatch" error even when the CN is right.
+
+Examples:
+
+```
+subjectAltName = DNS:app.example.com, DNS:www.example.com, IP:10.0.0.5
+```
+
+| SAN entry | Covers |
+|---|---|
+| `DNS:app.example.com` | Exactly that hostname |
+| `DNS:*.apps.example.com` | `a.apps.example.com`, `b.apps.example.com` (one level only) |
+| `IP:10.0.0.5` | That IP address (when clients connect by IP) |
+
+The wildcard `*.apps.example.com` does **not** cover `a.b.apps.example.com`, and it does **not** cover `apps.example.com` itself.
+
+Add several names in one request:
+
+```bash
+-addext "subjectAltName=DNS:app.example.com,DNS:www.example.com,IP:10.0.0.5"
+```
+
+Check the SAN of a certificate:
+
+```bash
+openssl x509 -in tls.crt -noout -ext subjectAltName
+```
+
+On older OpenSSL: `openssl x509 -in tls.crt -noout -text | grep -A1 "Alternative"`.
+
+---
+
+## 6. Certificate extensions
+
+Extensions are extra fields inside a certificate that define what it may be used for and which names it covers.
+
+| Extension | Purpose | Typical value |
+|---|---|---|
+| `subjectAltName` | Valid hostnames and IPs | `DNS:app.example.com` |
+| `basicConstraints` | Whether the holder can act as a CA | `CA:TRUE` (a CA) or `CA:FALSE` (server certificate) |
+| `keyUsage` | What the key may do | `digitalSignature, keyEncipherment` |
+| `extendedKeyUsage` | The purpose of the certificate | `serverAuth` (web server), `clientAuth` (client login), `codeSigning` |
+| `subjectKeyIdentifier` | ID of this key | auto-generated |
+| `authorityKeyIdentifier` | ID of the issuer's key | links the certificate to its issuer |
+
+Show them:
+
+```bash
+openssl x509 -in tls.crt -noout -ext subjectAltName,basicConstraints,keyUsage,extendedKeyUsage
+```
+
+Add extensions from a file (useful when signing with a CA):
+
+```bash
+cat > server.ext <<'EOF'
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:app.apps.example.com
+EOF
+
+openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out tls.crt -days 365 -sha256 -extfile server.ext
+```
+
+---
+
+## 7. Your own CA: sign a server certificate
+
+This gives you a certificate that clients trust once they trust your `ca.crt`.
+
+```bash
+# 1. CA private key
+openssl genrsa -out ca.key 4096
+
+# 2. Self-signed CA certificate (10 years)
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -subj "/CN=Lab CA" -out ca.crt
+
+# 3. Server key and CSR (as in section 3)
+openssl genrsa -out tls.key 2048
+openssl req -new -key tls.key -out tls.csr \
+  -subj "/CN=app.apps.example.com" \
+  -addext "subjectAltName=DNS:app.apps.example.com"
+
+# 4. Sign the CSR with the CA
+openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out tls.crt -days 365 -sha256 -copy_extensions copy
+```
+
+| Flag | Meaning |
+|---|---|
+| `-CA ca.crt` | The CA certificate that issues this one |
+| `-CAkey ca.key` | The CA's private key used to sign |
+| `-CAcreateserial` | Create `ca.srl`, a serial number counter |
+| `-sha256` | Hash algorithm for the signature |
+
+```mermaid
+flowchart LR
+    CAK["ca.key"] --> CAC["ca.crt<br/>(self-signed CA cert)"]
+    SK["tls.key"] --> CSR["tls.csr"]
+    CSR --> SIGN{{"openssl x509 -req<br/>-CA ca.crt -CAkey ca.key"}}
+    CAC --> SIGN
+    CAK --> SIGN
+    SIGN --> CRT["tls.crt"]
+```
+
+Give `ca.crt` to clients (`curl --cacert ca.crt https://...`, or `oc create route ... --ca-cert=ca.crt`).
+
+---
+
+## 8. Inspect and verify
+
+```bash
+# What is in the CSR
+openssl req  -in tls.csr -noout -text
+
+# What is in the certificate
+openssl x509 -in tls.crt -noout -text
+openssl x509 -in tls.crt -noout -subject -issuer -dates
+openssl x509 -in tls.crt -noout -ext subjectAltName
+
+# Is the CSR's signature valid
+openssl req -in tls.csr -noout -verify
+
+# Does the certificate chain to the CA
+openssl verify -CAfile ca.crt tls.crt
+
+# Is the private key valid
+openssl rsa -in tls.key -check -noout
+```
+
+### Check that a key matches a certificate
+
+Both commands must print the same hash:
+
+```bash
+openssl x509 -in tls.crt -noout -pubkey | openssl md5
+openssl pkey -in tls.key -pubout | openssl md5
+```
+
+### Test a live server
+
+```bash
+openssl s_client -connect app.apps.example.com:443 -servername app.apps.example.com -showcerts
+```
+
+`-servername` sets SNI, which many servers (including OpenShift routers) need to return the right certificate.
+
+---
+
+## 9. Getting OpenSSL help on a machine
+
+```bash
+openssl version                 # which OpenSSL you have
+openssl help                    # list of commands
+openssl list -commands          # same list, one per line
+openssl req -help               # options of one command
+openssl x509 -help
+openssl genrsa -help
+man openssl-req                 # OpenSSL 3.x manual page (RHEL 9)
+man req                         # older systems
+man openssl-x509
+man x509v3_config               # extension syntax (subjectAltName etc.)
+man -k openssl                  # search all OpenSSL pages
+```
+
+macOS note: the default `openssl` on a Mac is **LibreSSL**, which differs from OpenSSL 3. Some flags (such as `-copy_extensions` and `-addext`) may behave differently. Install the real one with `brew install openssl@3` and run `$(brew --prefix openssl@3)/bin/openssl`. RHEL machines (including the exam) use real OpenSSL.
+
+---
+
+## 10. Use in OpenShift
+
+### 10.1 TLS secret
+
+```bash
+oc create secret tls my-tls --cert=tls.crt --key=tls.key
+```
+
+### 10.2 Route types
+
+| Route type | Where TLS ends | Certificates you give |
+|---|---|---|
+| `edge` | At the router | Route certificate and key (`--cert`, `--key`, optional `--ca-cert`) |
+| `passthrough` | At the pod | None on the route; the pod holds the certificate |
+| `reencrypt` | At the router, then re-encrypted to the pod | Route certificate plus `--dest-ca-cert` (CA that signed the pod's certificate) |
+
+```mermaid
+flowchart LR
+    U["Client"] -->|"HTTPS"| R["Router"]
+    R -->|"edge: plain HTTP"| P1["Pod"]
+    R -->|"reencrypt: new TLS session"| P2["Pod with certificate"]
+    U -->|"passthrough: TLS goes straight through"| P3["Pod with certificate"]
+```
+
+Create an edge route with a custom certificate:
+
+```bash
+oc create route edge app --service=app \
+  --cert=tls.crt --key=tls.key --ca-cert=ca.crt \
+  --hostname=app.apps.example.com
+```
+
+Create a reencrypt route:
+
+```bash
+oc create route reencrypt app --service=app \
+  --cert=tls.crt --key=tls.key --ca-cert=ca.crt \
+  --dest-ca-cert=pod-ca.crt --hostname=app.apps.example.com
+```
+
+Create a passthrough route:
+
+```bash
+oc create route passthrough app --service=app --hostname=app.apps.example.com
+```
+
+### 10.3 Let OpenShift issue a certificate for a service (service CA)
+
+```bash
+oc annotate service app service.beta.openshift.io/serving-cert-secret-name=app-tls
+oc get secret app-tls
+```
+
+OpenShift's service CA creates a secret `app-tls` holding `tls.crt` and `tls.key` for the service's internal DNS name. Mount the secret into the pod.
+
+### 10.4 Rules to remember
+
+- The route hostname **must be in the certificate's SAN**.
+- Use an **unencrypted** key (no passphrase). OpenShift cannot prompt for one.
+- If the certificate is signed by your own CA, clients need `ca.crt` to trust it.
+
+---
+
+## 11. Common errors and fixes
+
+| Error | Likely cause | Fix |
+|---|---|---|
+| `x509: certificate signed by unknown authority` | Client does not trust the CA | Give the client `ca.crt` (`--cacert`, `--ca-cert`, or add to the trust store) |
+| `x509: certificate is valid for X, not Y` / name mismatch | Hostname missing from the SAN | Reissue the certificate with the correct `-addext "subjectAltName=DNS:..."` |
+| SAN missing after signing | `-copy_extensions copy` not used | Add it, or use `-extfile` |
+| `tls: private key does not match public key` | Key and certificate are not a pair | Compare the hashes (section 8) and use the right key |
+| `x509: certificate has expired` | Past `-days` | Issue a new certificate |
+| `unable to load Private Key` / asks for a passphrase | Key is encrypted | Remove the passphrase: `openssl rsa -in tls.key -out tls-nopass.key` |
+| `unknown option -copy_extensions` | OpenSSL older than 3.0 | Use `-extfile` with a `subjectAltName` line |
+| `UNPROTECTED PRIVATE KEY FILE` (SSH) | Key file permissions too open | `chmod 600 keyfile` |
+
+---
+
+## 12. Format conversions
+
+```bash
+# PEM certificate to DER
+openssl x509 -in tls.crt -outform der -out tls.der
+
+# DER back to PEM
+openssl x509 -in tls.der -inform der -out tls.crt
+
+# Bundle key + certificate + CA into PKCS#12 (.p12 / .pfx)
+openssl pkcs12 -export -out bundle.p12 -inkey tls.key -in tls.crt -certfile ca.crt
+
+# Extract from PKCS#12
+openssl pkcs12 -in bundle.p12 -nodes -out all.pem
+```
+
+Full chain file order (server first, then intermediates, root optional):
+
+```bash
+cat tls.crt intermediate.crt > fullchain.crt
+```
+
+---
+
+## 13. Revision questions
+
+Try to answer without looking, then check the sections above.
+
+1. What are the three files created in the key, CSR, certificate workflow, and which one is secret?
+2. What does a CSR contain, and what does it not contain?
+3. Why does `openssl x509 -req` need `-copy_extensions copy`?
+4. What is the difference between `-signkey` and `-CA ... -CAkey ...`?
+5. Why do modern clients ignore the CN?
+6. Does `*.apps.example.com` cover `apps.example.com`? Does it cover `a.b.apps.example.com`?
+7. What does `basicConstraints = CA:FALSE` mean?
+8. How do you check that a key matches a certificate?
+9. Which OpenShift route type needs `--dest-ca-cert`?
+10. Why must keys for routes have no passphrase?
+
+### Answers
+
+1. `tls.key` (secret), `tls.csr`, `tls.crt`.
+2. Public key, subject, requested extensions, a signature by your private key. Not the private key.
+3. The command ignores CSR extensions by default, so the SAN would be lost.
+4. `-signkey` makes a self-signed certificate; `-CA/-CAkey` issues one signed by a separate CA.
+5. The CN holds one name and is legacy; the SAN lists all valid names and is the standard check.
+6. No for both: wildcards match exactly one label.
+7. The certificate cannot sign other certificates (it is an end-entity certificate).
+8. Compare `openssl x509 -noout -pubkey | md5` with `openssl pkey -pubout | md5`.
+9. `reencrypt`.
+10. The router cannot prompt for a passphrase to unlock the key.
+
+</script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+(function(){
+  var md = document.getElementById('md').textContent;
+  var doc = document.getElementById('doc');
+  var status = document.getElementById('status');
+  function fallback(){
+    var pre = document.createElement('pre');
+    pre.textContent = md;
+    doc.appendChild(pre);
+    status.textContent = 'The renderer could not load, so the raw Markdown is shown.';
+  }
+  if (typeof marked === 'undefined') { fallback(); return; }
+  doc.innerHTML = marked.parse(md);
+  status.remove();
+
+  // heading ids so the table of contents links work
+  doc.querySelectorAll('h1,h2,h3,h4').forEach(function(h){
+    var id = h.textContent.toLowerCase().replace(/[^\w\- ]+/g,'').trim().replace(/ /g,'-');
+    if (id) h.id = id;
+  });
+  doc.querySelectorAll('a[href^="#"]').forEach(function(a){
+    a.addEventListener('click', function(e){
+      var t = document.getElementById(a.getAttribute('href').slice(1));
+      if (t) { e.preventDefault(); t.scrollIntoView(); }
+    });
+  });
+
+  // wrap tables so wide ones scroll
+  doc.querySelectorAll('table').forEach(function(t){
+    var w = document.createElement('div'); w.className = 'tablewrap';
+    t.parentNode.insertBefore(w, t); w.appendChild(t);
+  });
+
+  // mermaid blocks
+  var diagrams = [];
+  doc.querySelectorAll('pre > code.language-mermaid').forEach(function(c){
+    var d = document.createElement('div');
+    d.className = 'mermaid';
+    d.textContent = c.textContent;
+    c.parentNode.replaceWith(d);
+    diagrams.push(d);
+  });
+  if (typeof mermaid !== 'undefined' && diagrams.length) {
+    var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({startOnLoad:false, theme: dark ? 'dark' : 'default', securityLevel:'strict'});
+    mermaid.run({nodes: diagrams}).catch(function(){});
+  }
+
+  // copy buttons on code blocks
+  doc.querySelectorAll('pre').forEach(function(pre){
+    var b = document.createElement('button');
+    b.className = 'copy'; b.type = 'button'; b.textContent = 'Copy';
+    b.addEventListener('click', function(){
+      var code = pre.querySelector('code');
+      var text = (code || pre).textContent;
+      try {
+        navigator.clipboard.writeText(text).then(function(){
+          b.textContent = 'Copied'; setTimeout(function(){ b.textContent = 'Copy'; }, 1500);
+        }, function(){ b.textContent = 'Select and copy'; });
+      } catch (err) { b.textContent = 'Select and copy'; }
+    });
+    pre.appendChild(b);
+  });
+})();
+</script>
+</body>
+</html>
